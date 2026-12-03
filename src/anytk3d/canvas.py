@@ -4367,9 +4367,10 @@ class Tkinter3DCanvas(tk.Frame):
         points = np.asarray(
             [item["point"].to_tuple() for item in scene.callouts], dtype=np.float32
         )
-        _, screen_x, screen_y, valid = self._project(
+        camera_space, screen_x, screen_y, valid = self._project(
             points, origin, basis, x_scale, y_scale, half_width, half_height, near
         )
+        valid = valid & (camera_space[:, 2] <= float(self.camera.far))
         plane = self._section_plane
         if plane is not None and plane.enabled:
             normal = np.asarray(plane.normal.to_tuple(), dtype=np.float32)
@@ -5654,7 +5655,8 @@ class Tkinter3DCanvas(tk.Frame):
     ) -> None:
         """Change draw style on a retained mesh; nothing changes if any value is refused.
 
-        Opacity is drawn with Tk stipple patterns on faces. ``outline`` and
+        Opacity is approximated with Tk stipple patterns on faces only; lines
+        stay opaque and fast interaction frames draw solid. ``outline`` and
         ``width`` restyle existing lines and face edges; they create none.
         ``color`` applies where no face colours or scalar fields are shown.
         """
@@ -5683,11 +5685,20 @@ class Tkinter3DCanvas(tk.Frame):
                 raise TypeError(f"{name} must be a colour string")
             if parse_color(value) is None:
                 raise ValueError(f"{name} must be a supported colour")
+            try:
+                self.canvas.winfo_rgb(value)
+            except tk.TclError:
+                raise ValueError(f"{name} must be a colour Tk can draw") from None
             values[name] = value
         if "opacity" in values and values["opacity"] != obj["opacity"]:
             if obj.get("stipple"):
                 raise NotImplementedError("opacity cannot override an explicit stipple")
-            if not handle.mesh.triangle_count:
+            if values["opacity"] == 0.0:
+                raise NotImplementedError(
+                    "a stipple cannot draw zero opacity; use the handle's visibility"
+                )
+            meshes = [handle.mesh, *(mesh for _, mesh in handle.chunks)]
+            if not any(mesh.triangle_count for mesh in meshes):
                 raise NotImplementedError("the Tk renderer draws opacity on faces only")
         if obj.get("outline"):
             if "line_color" in values:
@@ -5822,6 +5833,8 @@ class Tkinter3DCanvas(tk.Frame):
     ) -> None:
         if callout and importlib.util.find_spec("any3dview.callouts") is None:
             raise NotImplementedError("text callouts require ANY3dView 0.5.6 or later")
+        if callout and not draw_overlay:
+            raise NotImplementedError("the Tk renderer does not depth-test callouts")
         self._add_object(
             {
                 "type": "text",

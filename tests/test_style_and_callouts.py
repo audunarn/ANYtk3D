@@ -139,3 +139,48 @@ def test_callouts_disappear_when_the_scene_is_cleared(root):
     canvas.clear(keep_canvas=True)
     canvas.redraw()
     assert canvas.canvas.find_withtag('_tk3d_callout') == ()
+
+
+def test_colour_only_tk_can_draw_is_accepted(root):
+    canvas = viewer(root)
+    handle = canvas.add_mesh_arrays(triangle())
+    before = dict(canvas.objects[-1])
+    with pytest.raises(ValueError):
+        canvas.set_mesh_style(handle, outline='#+12345', width=2.5)
+    assert canvas.objects[-1] == before
+
+
+def test_opacity_applies_to_a_mesh_whose_faces_are_all_in_chunks(root):
+    canvas = viewer(root)
+    empty = MeshArrays(np.zeros((0, 3)), np.zeros((0, 3), dtype=np.uint32))
+    handle = canvas.add_mesh_arrays(empty)
+    handle.add_chunk('part', triangle(lines=False))
+    canvas.set_mesh_opacity(handle, 0.5)
+    assert primitives(canvas, handle, 'faces')[0]['opacity'] == 0.5
+
+
+def test_zero_opacity_is_refused_because_a_stipple_would_still_show(root):
+    canvas = viewer(root)
+    handle = canvas.add_mesh_arrays(triangle())
+    with pytest.raises(NotImplementedError, match='visib'):
+        canvas.set_mesh_opacity(handle, 0.0)
+    assert canvas.objects[-1]['opacity'] == 1.0
+
+
+def test_depth_tested_callouts_are_refused(root):
+    canvas = viewer(root)
+    with pytest.raises(NotImplementedError):
+        canvas.add_text(Point3D(0, 0, 0), 'pin', callout=True, draw_overlay=False)
+    assert not canvas.objects
+
+
+def test_callouts_beyond_the_far_plane_are_not_drawn(root):
+    pytest.importorskip('any3dview.callouts')
+    canvas = viewer(root)
+    canvas.add_text(Point3D(0, 0, 0), 'pin', callout=True)
+    canvas.redraw()
+    assert len(canvas._callout_placements) == 1
+    distance = canvas.camera.position - canvas.camera.target
+    canvas.camera.far = 0.5 * distance.length()
+    canvas.redraw()
+    assert canvas._callout_placements == ()
