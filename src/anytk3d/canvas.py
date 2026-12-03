@@ -50,9 +50,11 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import numbers
 import sys
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from dataclasses import replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -203,6 +205,7 @@ def _mix_color(base: str, overlay: str, amount: float) -> str:
 _TAG_POLYGON = "_tk3d_face"
 _TAG_LINE = "_tk3d_line"
 _TAG_TEXT = "_tk3d_text"
+_TAG_CALLOUT = "_tk3d_callout"
 _TAG_MARKER = "_tk3d_marker"
 _TAG_SELECTION = "_tk3d_selection"
 _TAG_HUD = "_tk3d_hud"
@@ -221,6 +224,7 @@ _RESERVED_TAGS = frozenset(
         _TAG_POLYGON,
         _TAG_LINE,
         _TAG_TEXT,
+        _TAG_CALLOUT,
         _TAG_MARKER,
         _TAG_SELECTION,
         _TAG_HUD,
@@ -308,6 +312,39 @@ def _coerce_pick_bindings(
     return bindings
 
 
+def _pixel_width(value: Any) -> float:
+    """Whole widths stay integers; restyled fractional widths are kept."""
+    width = float(value)
+    return int(width) if width.is_integer() else width
+
+
+class _CalloutPainter:
+    """The drawing surface ``any3dview.callouts`` expects, on a Tk canvas."""
+
+    def __init__(self, canvas: tk.Canvas) -> None:
+        self._canvas = canvas
+        self._fonts: Dict[Any, tkfont.Font] = {}
+
+    def text_size(self, text: str, font: Any) -> Tuple[float, float]:
+        measured = self._fonts.get(font)
+        if measured is None:
+            measured = self._fonts[font] = tkfont.Font(root=self._canvas, font=font)
+        return float(measured.measure(text)), float(measured.metrics("linespace"))
+
+    def line(self, start, end, color, width=1, depth=None) -> None:
+        self._canvas.create_line(*start, *end, fill=color, width=width, tags=_TAG_CALLOUT)
+
+    def rectangle(self, rect, color, width=1, fill="", fill_alpha=1.0, depth=None) -> None:
+        self._canvas.create_rectangle(
+            *rect, outline=color, width=width, fill=fill, tags=_TAG_CALLOUT
+        )
+
+    def text(self, position, text, color, font=None, anchor="nw", depth=None) -> None:
+        self._canvas.create_text(
+            *position, text=text, fill=color, font=font, anchor=anchor, tags=_TAG_CALLOUT
+        )
+
+
 class _CompiledScene:
     """Flat array form of a primitive list, ready for per-frame projection."""
 
@@ -368,6 +405,7 @@ class _CompiledScene:
         "text_points",
         "text_layer",
         "text_content",
+        "callouts",
         "shade_key",
     )
 
@@ -428,6 +466,7 @@ class _CompiledScene:
         self.text_points = np.empty((0, 3), dtype=np.float32)
         self.text_layer = np.empty(0, dtype=np.float32)
         self.text_content: List[Tuple[str, str, Any, str]] = []
+        self.callouts: List[Dict[str, Any]] = []
         self.shade_key: Any = None
 
     @property
@@ -3100,6 +3139,9 @@ class Tkinter3DCanvas(tk.Frame):
 
             if kind == "text":
                 point = primitive["point"]
+                if primitive.get("callout"):
+                    scene.callouts.append(primitive)
+                    continue
                 text_points.append((point.x, point.y, point.z))
                 text_layer.append(float(primitive.get("layer", 35)))
                 scene.text_content.append(
@@ -3539,6 +3581,9 @@ class Tkinter3DCanvas(tk.Frame):
             scene, origin, basis, x_scale, y_scale, half_width, half_height, near
         )
         self._draw_texts(
+            scene, origin, basis, x_scale, y_scale, half_width, half_height, near, plot_width
+        )
+        self._draw_callouts(
             scene, origin, basis, x_scale, y_scale, half_width, half_height, near, plot_width
         )
 
@@ -4299,6 +4344,52 @@ class Tkinter3DCanvas(tk.Frame):
 
         self._hide_unused(self._text_pool, self._text_state, needed)
 
+    def _draw_callouts(
+        self,
+        scene: _CompiledScene,
+        origin: np.ndarray,
+        basis: np.ndarray,
+        x_scale: float,
+        y_scale: float,
+        half_width: float,
+        half_height: float,
+        near: float,
+        plot_width: int,
+    ) -> None:
+        """Lay out callout labels with the shared core; redrawn every frame."""
+        self.canvas.delete(_TAG_CALLOUT)
+        self._callout_placements: Tuple[Any, ...] = ()
+        self._callout_omitted = 0
+        if not scene.callouts:
+            return
+        from any3dview.callouts import draw_callouts
+
+        points = np.asarray(
+            [item["point"].to_tuple() for item in scene.callouts], dtype=np.float32
+        )
+        _, screen_x, screen_y, valid = self._project(
+            points, origin, basis, x_scale, y_scale, half_width, half_height, near
+        )
+        plane = self._section_plane
+        if plane is not None and plane.enabled:
+            normal = np.asarray(plane.normal.to_tuple(), dtype=np.float32)
+            valid = valid & (points @ normal >= float(plane.offset))
+        items = [
+            {
+                "key": item["callout_key"] or repr((item["point"].to_tuple(), item["text"])),
+                "text": item["text"],
+                "anchor": (float(screen_x[index]), float(screen_y[index])),
+                "font": item["font"],
+            }
+            for index, item in enumerate(scene.callouts)
+            if valid[index]
+        ]
+        self._callout_placements, self._callout_omitted = draw_callouts(
+            _CalloutPainter(self.canvas), items, plot_width, self.height
+        )
+        for tag in (_TAG_HUD, _TAG_SELECTION):
+            self.canvas.tag_raise(tag)
+
     def _ensure_pool(
         self,
         pool: List[int],
@@ -4316,7 +4407,7 @@ class Tkinter3DCanvas(tk.Frame):
         if restack:
             # New face items are created on top; lines, texts and the HUD must
             # stay above them.
-            for tag in (_TAG_LINE, _TAG_MARKER, _TAG_TEXT, _TAG_HUD, _TAG_SELECTION):
+            for tag in (_TAG_LINE, _TAG_MARKER, _TAG_TEXT, _TAG_CALLOUT, _TAG_HUD, _TAG_SELECTION):
                 try:
                     self.canvas.tag_raise(tag)
                 except tk.TclError:
@@ -4476,6 +4567,8 @@ class Tkinter3DCanvas(tk.Frame):
                     "anchor": obj.get("anchor", tk.CENTER),
                     "layer": int(obj.get("layer", 35)),
                     "draw_overlay": bool(obj.get("draw_overlay", True)),
+                    "callout": bool(obj.get("callout", False)),
+                    "callout_key": str(obj.get("callout_key", "")),
                 }
             ]
         if object_type == "polygon":
@@ -4708,7 +4801,7 @@ class Tkinter3DCanvas(tk.Frame):
                         "vertices": line_vertices,
                         "total": len(line_indices),
                         "color": str(obj.get("line_color") or obj.get("outline") or "black"),
-                        "width": int(obj.get("line_width") or obj.get("width", 1)),
+                        "width": _pixel_width(obj.get("line_width") or obj.get("width", 1)),
                         "layer": int(obj.get("line_layer", 30)),
                         "tags": obj.get("tags", ""),
                         "owner_table": owner_table,
@@ -5540,6 +5633,80 @@ class Tkinter3DCanvas(tk.Frame):
         self._invalidate_geometry_cache()
         self._request_redraw()
 
+    def _owned_mesh_object(self, handle: MeshHandle) -> Dict[str, Any]:
+        if not isinstance(handle, MeshHandle):
+            raise TypeError("handle must be MeshHandle")
+        handle._check()
+        if getattr(self, "_destroyed", False):
+            raise RuntimeError("viewer has been closed")
+        for obj in self.objects:
+            if obj.get("handle") is handle:
+                return obj
+        raise ValueError("mesh handle does not belong to this viewer")
+
+    def set_mesh_opacity(self, handle: MeshHandle, opacity: float) -> None:
+        """Change a live mesh's face opacity without rebuilding its geometry."""
+        self.set_mesh_style(handle, opacity=opacity)
+
+    def set_mesh_style(
+        self, handle: MeshHandle, *, opacity=..., lit=..., outline=...,
+        width=..., color=...,
+    ) -> None:
+        """Change draw style on a retained mesh; nothing changes if any value is refused.
+
+        Opacity is drawn with Tk stipple patterns on faces. ``outline`` and
+        ``width`` restyle existing lines and face edges; they create none.
+        ``color`` applies where no face colours or scalar fields are shown.
+        """
+        obj = self._owned_mesh_object(handle)
+        values: Dict[str, Any] = {}
+        for name, value in (("opacity", opacity), ("line_width", width)):
+            if value is ...:
+                continue
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+                raise TypeError(f"{name} must be a real number")
+            value = float(value)
+            if name == "opacity":
+                if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                    raise ValueError("opacity must be finite and between 0 and 1")
+            elif not math.isfinite(value) or value < 0.5:
+                raise ValueError("line_width must be finite and at least 0.5")
+            values[name] = value
+        if lit is not ...:
+            if not isinstance(lit, (bool, np.bool_)):
+                raise TypeError("lit must be boolean")
+            values["lit"] = bool(lit)
+        for name, value in (("line_color", outline), ("color", color)):
+            if value is ...:
+                continue
+            if not isinstance(value, str):
+                raise TypeError(f"{name} must be a colour string")
+            if parse_color(value) is None:
+                raise ValueError(f"{name} must be a supported colour")
+            values[name] = value
+        if "opacity" in values and values["opacity"] != obj["opacity"]:
+            if obj.get("stipple"):
+                raise NotImplementedError("opacity cannot override an explicit stipple")
+            if not handle.mesh.triangle_count:
+                raise NotImplementedError("the Tk renderer draws opacity on faces only")
+        if obj.get("outline"):
+            if "line_color" in values:
+                values["outline"] = values["line_color"]
+            if "line_width" in values:
+                values["width"] = values["line_width"]
+        values = {name: value for name, value in values.items() if obj.get(name) != value}
+        if not values:
+            return
+        obj.update(values)
+        self._invalidate_geometry_cache()
+        self._request_redraw()
+
+    def set_section_box(self, center, half_extents, orientation=(0.,0.,0.,1.), enabled=True) -> None:
+        raise NotImplementedError("the Tk renderer does not support an oriented section box")
+
+    def clear_section_box(self) -> None:
+        raise NotImplementedError("the Tk renderer does not support an oriented section box")
+
     def add_mesh_arrays(
         self,
         mesh: MeshArrays,
@@ -5650,7 +5817,11 @@ class Tkinter3DCanvas(tk.Frame):
         anchor: str = tk.CENTER,
         layer: int = 35,
         draw_overlay: bool = True,
+        callout: bool = False,
+        callout_key: str = "",
     ) -> None:
+        if callout and importlib.util.find_spec("any3dview.callouts") is None:
+            raise NotImplementedError("text callouts require ANY3dView 0.5.6 or later")
         self._add_object(
             {
                 "type": "text",
@@ -5661,6 +5832,8 @@ class Tkinter3DCanvas(tk.Frame):
                 "anchor": anchor,
                 "layer": int(layer),
                 "draw_overlay": bool(draw_overlay),
+                "callout": bool(callout),
+                "callout_key": str(callout_key),
             }
         )
 
