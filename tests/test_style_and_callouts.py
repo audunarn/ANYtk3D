@@ -184,3 +184,10 @@ def test_callouts_beyond_the_far_plane_are_not_drawn(root):
     canvas.camera.far = 0.5 * distance.length()
     canvas.redraw()
     assert canvas._callout_placements == ()
+
+
+def test_zero_opacity_is_refused_even_when_the_mesh_already_stores_zero(root):
+    canvas = viewer(root)
+    handle = canvas.add_mesh_arrays(triangle(), opacity=0.0)
+    with pytest.raises(NotImplementedError, match='visib'):
+        canvas.set_mesh_opacity(handle, 0.0)

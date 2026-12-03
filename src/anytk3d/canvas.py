@@ -5690,13 +5690,13 @@ class Tkinter3DCanvas(tk.Frame):
             except tk.TclError:
                 raise ValueError(f"{name} must be a colour Tk can draw") from None
             values[name] = value
+        if values.get("opacity") == 0.0:
+            raise NotImplementedError(
+                "a stipple cannot draw zero opacity; use the handle's visibility"
+            )
         if "opacity" in values and values["opacity"] != obj["opacity"]:
             if obj.get("stipple"):
                 raise NotImplementedError("opacity cannot override an explicit stipple")
-            if values["opacity"] == 0.0:
-                raise NotImplementedError(
-                    "a stipple cannot draw zero opacity; use the handle's visibility"
-                )
             meshes = [handle.mesh, *(mesh for _, mesh in handle.chunks)]
             if not any(mesh.triangle_count for mesh in meshes):
                 raise NotImplementedError("the Tk renderer draws opacity on faces only")
