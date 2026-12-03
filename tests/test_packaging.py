@@ -177,7 +177,7 @@ def test_release_candidate_builds_an_importable_wheel_pair(metadata, tmp_path):
                 'import pathlib; import any3dview; import anytk3d; '
                 'from anytk3d._selection import ProjectedSelectionIndex; '
                 f'assert anytk3d.__version__ == {metadata["version"]!r}; '
-                "assert any3dview.__version__ == '0.5.5'; "
+                f'assert any3dview.__version__ == {core_metadata["version"]!r}; '
                 f'assert pathlib.Path(anytk3d.__file__).resolve().is_relative_to('
                 f'pathlib.Path({str(wheels[0])!r}).resolve()); '
                 f'assert pathlib.Path(any3dview.__file__).resolve().is_relative_to('
